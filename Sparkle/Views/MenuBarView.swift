@@ -78,9 +78,7 @@ struct MenuBarView: View {
 
             Button {
                 NSApp.activate(ignoringOtherApps: true)
-                if let window = NSApp.windows.first(where: { $0.title == "Sparkle" }) {
-                    window.makeKeyAndOrderFront(nil)
-                }
+                openWindow(id: "main-window")
             } label: {
                 HStack {
                     Text("Open History")

@@ -10,35 +10,36 @@ import Foundation
 final class LLMService {
     private let settings: AppSettings
 
-    init(settings: AppSettings = .shared) {
-        self.settings = settings
+    private struct ChatRequest: Encodable {
+        struct Message: Encodable {
+            let role: String
+            let content: String
+        }
+        let model: String
+        let messages: [Message]
+        let temperature: Double
+        let max_tokens: Int
     }
 
-    /// Polish with accumulated sentences from streaming STT
-    /// Collects all sentences until isComplete, then processes with LLM
-    func polishWithAccumulation(
-        sentences: AsyncThrowingStream<STTPartialResult, Error>
-    ) async throws -> String {
-        var fullTranscript = ""
-
-        // Collect all sentences until completion
-        for try await partial in sentences {
-            if partial.isComplete { break }
-            if !partial.text.isEmpty {
-                if !fullTranscript.isEmpty {
-                    fullTranscript += " "
-                }
-                fullTranscript += partial.text
+    private struct ChatResponse: Decodable {
+        struct Choice: Decodable {
+            struct Message: Decodable {
+                let content: String?
             }
+            let message: Message
         }
+        let choices: [Choice]
+    }
 
-        // Handle empty transcript
-        let trimmedTranscript = fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTranscript.isEmpty else {
-            return fullTranscript
+    private struct ErrorEnvelope: Decodable {
+        struct ErrorDetail: Decodable {
+            let message: String
         }
+        let error: ErrorDetail
+    }
 
-        return try await polish(transcript: fullTranscript)
+    init(settings: AppSettings = .shared) {
+        self.settings = settings
     }
 
     func polish(transcript: String) async throws -> String {
@@ -52,20 +53,21 @@ final class LLMService {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 60
         request.setValue("Bearer \(settings.llmAPIKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body: [String: Any] = [
-            "model": settings.llmModel,
-            "messages": [
-                ["role": "system", "content": settings.transcriptionPrompt],
-                ["role": "user", "content": transcript]
+        let payload = ChatRequest(
+            model: settings.llmModel,
+            messages: [
+                .init(role: "system", content: settings.transcriptionPrompt),
+                .init(role: "user", content: transcript)
             ],
-            "temperature": 0.3,
-            "max_tokens": 4096
-        ]
+            temperature: 0.3,
+            max_tokens: 4096
+        )
 
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONEncoder().encode(payload)
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -75,20 +77,14 @@ final class LLMService {
             }
 
             guard httpResponse.statusCode == 200 else {
-                if let errorJson = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let error = errorJson["error"] as? [String: Any],
-                   let message = error["message"] as? String {
-                    throw LLMError.polishingFailed(message)
+                if let errorEnvelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) {
+                    throw LLMError.polishingFailed(errorEnvelope.error.message)
                 }
                 throw LLMError.polishingFailed("HTTP \(httpResponse.statusCode)")
             }
 
-            // Parse OpenAI-compatible response
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let firstChoice = choices.first,
-                  let message = firstChoice["message"] as? [String: Any],
-                  let content = message["content"] as? String else {
+            guard let decoded = try? JSONDecoder().decode(ChatResponse.self, from: data),
+                  let content = decoded.choices.first?.message.content else {
                 throw LLMError.invalidResponse
             }
 

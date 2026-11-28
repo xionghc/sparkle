@@ -2,11 +2,12 @@
 //  HistoryContentView.swift
 //  Sparkle
 //
-//  History list with grouped recordings and expandable rows
+//  History list with grouped recordings, inline editing, audio playback, and re-transcription
 //
 
 import SwiftUI
 import SwiftData
+import AVFoundation
 
 struct HistoryContentView: View {
     @Environment(\.modelContext) private var modelContext
@@ -23,7 +24,6 @@ struct HistoryContentView: View {
             return recordings
         }
         return recordings.filter { recording in
-            recording.title.localizedCaseInsensitiveContains(searchText) ||
             recording.polishedText.localizedCaseInsensitiveContains(searchText) ||
             recording.originalTranscript.localizedCaseInsensitiveContains(searchText)
         }
@@ -39,14 +39,12 @@ struct HistoryContentView: View {
             .sorted { $0.key > $1.key }
     }
 
-    // Cached formatter for section date headers
     private static let sectionDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy.MM.dd"
         return f
     }()
 
-    // Format date for section header
     private func formatSectionDate(_ date: Date) -> String {
         let calendar = Calendar.current
         if calendar.isDateInToday(date) {
@@ -129,10 +127,50 @@ struct HistoryContentView: View {
     }
 }
 
+// MARK: - Lightweight Audio Player
+
+@MainActor
+@Observable
+private final class RowAudioPlayer: NSObject, AVAudioPlayerDelegate {
+    var isPlaying = false
+    private var player: AVAudioPlayer?
+
+    func toggle(url: URL) {
+        if isPlaying {
+            stop()
+            return
+        }
+
+        do {
+            let audioPlayer = try AVAudioPlayer(contentsOf: url)
+            audioPlayer.delegate = self
+            if audioPlayer.play() {
+                player = audioPlayer
+                isPlaying = true
+            }
+        } catch {
+            stop()
+        }
+    }
+
+    func stop() {
+        player?.stop()
+        player = nil
+        isPlaying = false
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            self.stop()
+        }
+    }
+}
+
 // MARK: - Expandable Recording Row
 
 struct ExpandableRecordingRow: View {
     @Bindable var recording: Recording
+    @Environment(\.modelContext) private var modelContext
     @Environment(RecordingManager.self) private var recordingManager
 
     let isExpanded: Bool
@@ -141,13 +179,18 @@ struct ExpandableRecordingRow: View {
     @State private var isEditing = false
     @State private var editedText = ""
     @State private var showOriginal = false
+    @State private var audioPlayer = RowAudioPlayer()
+
+    private var hasAudioFile: Bool {
+        guard let url = recording.audioFileURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header Row (always visible)
             Button(action: onTap) {
                 HStack {
-                    // Only show status icon for non-completed states
                     if recording.status != .completed {
                         statusIcon
                             .frame(width: 20)
@@ -185,18 +228,23 @@ struct ExpandableRecordingRow: View {
                     .padding(.horizontal, 12)
 
                 VStack(alignment: .leading, spacing: 16) {
-                    // Polished Text Section
                     polishedSection
 
-                    // Original Transcript Section
                     if !recording.originalTranscript.isEmpty {
                         originalSection
                     }
 
-                    // Action Buttons
                     actionButtons
                 }
                 .padding(12)
+            }
+        }
+        .onDisappear {
+            audioPlayer.stop()
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            if !expanded {
+                audioPlayer.stop()
             }
         }
         .contextMenu {
@@ -207,11 +255,17 @@ struct ExpandableRecordingRow: View {
                 ClipboardManager.shared.copy(text: recording.originalTranscript)
             }
             Divider()
+            if hasAudioFile {
+                Button("Re-transcribe", systemImage: "arrow.clockwise") {
+                    recordingManager.retranscribe(recording)
+                }
+            }
             Button("Re-polish", systemImage: "sparkles") {
                 recordingManager.repolish(recording)
             }
             Divider()
             Button("Delete", systemImage: "trash", role: .destructive) {
+                audioPlayer.stop()
                 recordingManager.deleteRecording(recording)
             }
         }
@@ -253,6 +307,7 @@ struct ExpandableRecordingRow: View {
 
                     Button("Save") {
                         recording.polishedText = editedText
+                        try? modelContext.save()
                         isEditing = false
                     }
                     .font(.caption)
@@ -299,13 +354,35 @@ struct ExpandableRecordingRow: View {
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 ClipboardManager.shared.copy(text: recording.polishedText)
             } label: {
                 Label("Copy", systemImage: "doc.on.doc")
             }
             .buttonStyle(.bordered)
+            .disabled(recording.polishedText.isEmpty)
+
+            if let audioURL = recording.audioFileURL, hasAudioFile {
+                Button {
+                    audioPlayer.toggle(url: audioURL)
+                } label: {
+                    Label(
+                        audioPlayer.isPlaying ? "Stop" : "Play",
+                        systemImage: audioPlayer.isPlaying ? "stop.fill" : "play.fill"
+                    )
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    audioPlayer.stop()
+                    recordingManager.retranscribe(recording)
+                } label: {
+                    Label("Re-transcribe", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .disabled(recording.status == .processing)
+            }
 
             Button {
                 recordingManager.repolish(recording)
@@ -313,10 +390,12 @@ struct ExpandableRecordingRow: View {
                 Label("Re-polish", systemImage: "sparkles")
             }
             .buttonStyle(.bordered)
+            .disabled(recording.originalTranscript.isEmpty)
 
             Spacer()
 
             Button(role: .destructive) {
+                audioPlayer.stop()
                 recordingManager.deleteRecording(recording)
             } label: {
                 Label("Delete", systemImage: "trash")

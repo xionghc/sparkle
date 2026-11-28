@@ -14,6 +14,7 @@ Speak, get polished text in real time.
 - **OpenAI Whisper** - OpenAI's Whisper API
 - **Deepgram** - Deepgram speech recognition API
 - **AssemblyAI** - AssemblyAI transcription service
+- **Aliyun ASR** - Aliyun DashScope Paraformer real-time streaming ASR
 - **Custom API** - Any OpenAI-compatible endpoint
 
 ### LLM Text Polishing

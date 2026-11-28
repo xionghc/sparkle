@@ -36,6 +36,7 @@ final class AppSettings {
         static let transcriptionPrompt = "transcriptionPrompt"
         static let enableHotkeys = "enableHotkeys"
         static let autoPasteEnabled = "autoPasteEnabled"
+        static let restoreClipboardAfterPaste = "restoreClipboardAfterPaste"
         static let localWhisperModelPath = "localWhisperModelPath"
     }
 
@@ -48,7 +49,7 @@ final class AppSettings {
     }
 
     var sttAPIKey: String {
-        didSet { defaults.set(sttAPIKey, forKey: Keys.sttAPIKey) }
+        didSet { KeychainHelper.save(sttAPIKey, forKey: Keys.sttAPIKey) }
     }
 
     var llmAPIURL: String {
@@ -56,7 +57,7 @@ final class AppSettings {
     }
 
     var llmAPIKey: String {
-        didSet { defaults.set(llmAPIKey, forKey: Keys.llmAPIKey) }
+        didSet { KeychainHelper.save(llmAPIKey, forKey: Keys.llmAPIKey) }
     }
 
     var llmModel: String {
@@ -73,6 +74,10 @@ final class AppSettings {
 
     var autoPasteEnabled: Bool {
         didSet { defaults.set(autoPasteEnabled, forKey: Keys.autoPasteEnabled) }
+    }
+
+    var restoreClipboardAfterPaste: Bool {
+        didSet { defaults.set(restoreClipboardAfterPaste, forKey: Keys.restoreClipboardAfterPaste) }
     }
 
     var localWhisperModelPath: String {
@@ -114,20 +119,42 @@ final class AppSettings {
         transcriptionPrompt = AppSettings.defaultPrompt
         enableHotkeys = true
         autoPasteEnabled = true
+        restoreClipboardAfterPaste = true
         localWhisperModelPath = ""
     }
 
+    private static func loadSecret(key: String, defaults: UserDefaults) -> String {
+        if let stored = KeychainHelper.read(forKey: key), !stored.isEmpty {
+            // Ensure legacy plaintext copy is cleaned up
+            if defaults.object(forKey: key) != nil {
+                defaults.removeObject(forKey: key)
+            }
+            return stored
+        }
+
+        // One-time migration from legacy plaintext UserDefaults storage
+        if let legacy = defaults.string(forKey: key), !legacy.isEmpty {
+            if KeychainHelper.save(legacy, forKey: key) {
+                defaults.removeObject(forKey: key)
+            }
+            return legacy
+        }
+
+        return ""
+    }
+
     private init() {
-        // Load from UserDefaults or use defaults
+        // Load from UserDefaults / Keychain or use defaults
         self.sttProviderRawValue = defaults.string(forKey: Keys.sttProvider) ?? STTProvider.openAIWhisper.rawValue
         self.sttAPIURL = defaults.string(forKey: Keys.sttAPIURL) ?? STTProvider.openAIWhisper.defaultURL
-        self.sttAPIKey = defaults.string(forKey: Keys.sttAPIKey) ?? ""
+        self.sttAPIKey = Self.loadSecret(key: Keys.sttAPIKey, defaults: defaults)
         self.llmAPIURL = defaults.string(forKey: Keys.llmAPIURL) ?? "https://api.openai.com/v1/chat/completions"
-        self.llmAPIKey = defaults.string(forKey: Keys.llmAPIKey) ?? ""
+        self.llmAPIKey = Self.loadSecret(key: Keys.llmAPIKey, defaults: defaults)
         self.llmModel = defaults.string(forKey: Keys.llmModel) ?? "gpt-4o-mini"
         self.transcriptionPrompt = defaults.string(forKey: Keys.transcriptionPrompt) ?? AppSettings.defaultPrompt
         self.enableHotkeys = defaults.object(forKey: Keys.enableHotkeys) as? Bool ?? true
         self.autoPasteEnabled = defaults.object(forKey: Keys.autoPasteEnabled) as? Bool ?? true
+        self.restoreClipboardAfterPaste = defaults.object(forKey: Keys.restoreClipboardAfterPaste) as? Bool ?? true
         self.localWhisperModelPath = defaults.string(forKey: Keys.localWhisperModelPath) ?? ""
     }
 }

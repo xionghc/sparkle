@@ -7,6 +7,7 @@
 
 import Foundation
 import AVFoundation
+import os
 
 final class AliyunASRService: STTServiceProtocol, RealtimeSTTServiceProtocol {
     private let apiKey: String
@@ -16,7 +17,6 @@ final class AliyunASRService: STTServiceProtocol, RealtimeSTTServiceProtocol {
     private let wsEndpoint = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 
     // Timeout configuration
-    private let connectionTimeout: TimeInterval = 30
     private let transcriptionTimeout: TimeInterval = 120
 
     init(apiKey: String, model: String = "paraformer-realtime-v2") {
@@ -45,45 +45,50 @@ final class AliyunASRService: STTServiceProtocol, RealtimeSTTServiceProtocol {
         audioStream: AsyncThrowingStream<Data, Error>
     ) -> AsyncThrowingStream<STTPartialResult, Error> {
         AsyncThrowingStream { continuation in
-            Task {
+            guard !self.apiKey.isEmpty else {
+                continuation.finish(throwing: STTError.invalidAPIKey)
+                return
+            }
+
+            let session = RealtimeWebSocketSession(
+                endpoint: self.wsEndpoint,
+                apiKey: self.apiKey,
+                model: self.model,
+                timeout: self.transcriptionTimeout,
+                onPartialResult: { result in
+                    continuation.yield(result)
+                },
+                onComplete: {
+                    continuation.finish()
+                },
+                onError: { error in
+                    continuation.finish(throwing: error)
+                }
+            )
+
+            let forwardTask = Task {
                 do {
-                    guard !self.apiKey.isEmpty else {
-                        continuation.finish(throwing: STTError.invalidAPIKey)
-                        return
-                    }
-
-                    // Create realtime WebSocket session
-                    let session = RealtimeWebSocketSession(
-                        endpoint: self.wsEndpoint,
-                        apiKey: self.apiKey,
-                        model: self.model,
-                        timeout: self.transcriptionTimeout,
-                        onPartialResult: { result in
-                            continuation.yield(result)
-                        },
-                        onComplete: {
-                            continuation.finish()
-                        },
-                        onError: { error in
-                            continuation.finish(throwing: error)
-                        }
-                    )
-
-                    // Start session and wait for ready
                     session.start()
                     try await session.waitForReady()
 
-                    // Forward audio stream to WebSocket
                     for try await audioChunk in audioStream {
+                        try Task.checkCancellation()
                         session.sendAudio(audioChunk)
                     }
 
-                    // Audio stream ended, send finish signal
                     session.finishAudio()
-
+                } catch is CancellationError {
+                    session.cancel()
+                    continuation.finish()
                 } catch {
+                    session.cancel()
                     continuation.finish(throwing: error)
                 }
+            }
+
+            continuation.onTermination = { _ in
+                forwardTask.cancel()
+                session.cancel()
             }
         }
     }
@@ -94,14 +99,12 @@ final class AliyunASRService: STTServiceProtocol, RealtimeSTTServiceProtocol {
         let asset = AVURLAsset(url: audioURL)
 
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
-            // If no audio track, try to read raw data
             guard let data = try? Data(contentsOf: audioURL) else {
                 throw STTError.fileReadError
             }
             return data
         }
 
-        // Create AVAssetReader
         let reader: AVAssetReader
         do {
             reader = try AVAssetReader(asset: asset)
@@ -109,7 +112,6 @@ final class AliyunASRService: STTServiceProtocol, RealtimeSTTServiceProtocol {
             throw STTError.transcriptionFailed("Cannot read audio file: \(error.localizedDescription)")
         }
 
-        // Configure output settings for PCM
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: 16000,
@@ -131,8 +133,14 @@ final class AliyunASRService: STTServiceProtocol, RealtimeSTTServiceProtocol {
             if let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) {
                 var length = 0
                 var dataPointer: UnsafeMutablePointer<Int8>?
-                CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPointer)
-                if let dataPointer = dataPointer {
+                CMBlockBufferGetDataPointer(
+                    blockBuffer,
+                    atOffset: 0,
+                    lengthAtOffsetOut: nil,
+                    totalLengthOut: &length,
+                    dataPointerOut: &dataPointer
+                )
+                if let dataPointer = dataPointer, length > 0 {
                     pcmData.append(Data(bytes: dataPointer, count: length))
                 }
             }
@@ -164,9 +172,33 @@ final class AliyunASRService: STTServiceProtocol, RealtimeSTTServiceProtocol {
     }
 }
 
-// MARK: - WebSocket Session
+// MARK: - Shared Helpers
 
-private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelegate {
+private func extractDashScopeErrorMessage(from json: [String: Any]) -> String {
+    if let header = json["header"] as? [String: Any],
+       let message = header["error_message"] as? String,
+       !message.isEmpty {
+        return message
+    }
+    if let payload = json["payload"] as? [String: Any],
+       let message = payload["message"] as? String,
+       !message.isEmpty {
+        return message
+    }
+    return "Unknown ASR error"
+}
+
+// MARK: - File-based WebSocket Session
+
+private final class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private struct State {
+        var isCompleted = false
+        var transcribedText = ""
+        var timeoutTask: Task<Void, Never>?
+        var webSocket: URLSessionWebSocketTask?
+        var session: URLSession?
+    }
+
     private let endpoint: String
     private let apiKey: String
     private let model: String
@@ -174,14 +206,18 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
     private let timeout: TimeInterval
     private let completion: (Result<String, Error>) -> Void
 
-    private var webSocket: URLSessionWebSocketTask?
-    private var session: URLSession?
-    private var taskId: String = UUID().uuidString
-    private var transcribedText: String = ""
-    private var isCompleted = false
-    private var timeoutTimer: Timer?
+    private let taskId: String = UUID().uuidString
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let chunkQueue = DispatchQueue(label: "com.sparkle.audio-chunks")
 
-    init(endpoint: String, apiKey: String, model: String, audioData: Data, timeout: TimeInterval, completion: @escaping (Result<String, Error>) -> Void) {
+    init(
+        endpoint: String,
+        apiKey: String,
+        model: String,
+        audioData: Data,
+        timeout: TimeInterval,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
         self.endpoint = endpoint
         self.apiKey = apiKey
         self.model = model
@@ -202,20 +238,23 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
 
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = timeout
-        // Use background queue for WebSocket handling + JSON parsing
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        let urlSession = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        let ws = urlSession.webSocketTask(with: request)
 
-        webSocket = session?.webSocketTask(with: request)
-        webSocket?.resume()
-
-        // Start timeout timer on main thread (Timer requires RunLoop)
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.timeoutTimer = Timer.scheduledTimer(withTimeInterval: self.timeout, repeats: false) { [weak self] _ in
-                self?.handleTimeout()
-            }
+        let timeoutDuration = timeout
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutDuration))
+            guard !Task.isCancelled else { return }
+            self?.complete(with: .failure(STTError.transcriptionFailed("Transcription timeout")))
         }
 
+        lock.withLock { state in
+            state.session = urlSession
+            state.webSocket = ws
+            state.timeoutTask = timeoutTask
+        }
+
+        ws.resume()
         receiveMessage()
         sendRunTask()
     }
@@ -247,7 +286,8 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
             return
         }
 
-        webSocket?.send(.string(jsonString)) { [weak self] error in
+        let ws = lock.withLock { $0.webSocket }
+        ws?.send(.string(jsonString)) { [weak self] error in
             if let error = error {
                 self?.complete(with: .failure(STTError.networkError(error)))
             }
@@ -259,12 +299,11 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
         let chunkSize = 3200
         var offset = 0
 
-        // Use a dedicated serial queue for chunk scheduling
-        let chunkQueue = DispatchQueue(label: "com.sparkle.audio-chunks")
-
         func sendNextChunk() {
-            guard !isCompleted, offset < audioData.count else {
-                // All audio sent, send finish task
+            let (completed, ws) = lock.withLock { ($0.isCompleted, $0.webSocket) }
+            guard !completed else { return }
+
+            guard offset < audioData.count else {
                 sendFinishTask()
                 return
             }
@@ -273,20 +312,22 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
             let chunk = audioData.subdata(in: offset..<end)
             offset = end
 
-            webSocket?.send(.data(chunk)) { [weak self] error in
+            ws?.send(.data(chunk)) { [weak self] error in
+                guard let self else { return }
                 if let error = error {
-                    self?.complete(with: .failure(STTError.networkError(error)))
+                    self.complete(with: .failure(STTError.networkError(error)))
                     return
                 }
 
-                // Small delay between chunks (simulate real-time streaming)
-                chunkQueue.asyncAfter(deadline: .now() + 0.05) {
+                self.chunkQueue.asyncAfter(deadline: .now() + 0.05) {
                     sendNextChunk()
                 }
             }
         }
 
-        sendNextChunk()
+        chunkQueue.async {
+            sendNextChunk()
+        }
     }
 
     private func sendFinishTask() {
@@ -306,12 +347,17 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
             return
         }
 
-        webSocket?.send(.string(jsonString)) { _ in }
+        let ws = lock.withLock { $0.webSocket }
+        ws?.send(.string(jsonString)) { _ in }
     }
 
     private func receiveMessage() {
-        webSocket?.receive { [weak self] result in
-            guard let self = self, !self.isCompleted else { return }
+        let (completed, ws) = lock.withLock { ($0.isCompleted, $0.webSocket) }
+        guard !completed, let ws else { return }
+
+        ws.receive { [weak self] result in
+            guard let self else { return }
+            guard !self.lock.withLock({ $0.isCompleted }) else { return }
 
             switch result {
             case .success(let message):
@@ -328,9 +374,7 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
                 self.receiveMessage()
 
             case .failure(let error):
-                if !self.isCompleted {
-                    self.complete(with: .failure(STTError.networkError(error)))
-                }
+                self.complete(with: .failure(STTError.networkError(error)))
             }
         }
     }
@@ -345,93 +389,91 @@ private class WebSocketTranscriptionSession: NSObject, URLSessionWebSocketDelega
 
         switch event {
         case "task-started":
-            // Ready to send audio
             sendAudioData()
 
         case "result-generated":
-            // Extract transcription result
             if let payload = json["payload"] as? [String: Any],
                let output = payload["output"] as? [String: Any],
                let sentence = output["sentence"] as? [String: Any],
                let sentenceText = sentence["text"] as? String,
-               let sentenceEnd = sentence["sentence_end"] as? Bool {
-                if sentenceEnd {
-                    // Final result for this sentence
-                    if !transcribedText.isEmpty {
-                        transcribedText += " "
+               let sentenceEnd = sentence["sentence_end"] as? Bool,
+               sentenceEnd,
+               !sentenceText.isEmpty {
+                lock.withLock { state in
+                    if !state.transcribedText.isEmpty {
+                        state.transcribedText += " "
                     }
-                    transcribedText += sentenceText
+                    state.transcribedText += sentenceText
                 }
             }
 
         case "task-finished":
-            // Transcription complete
-            complete(with: .success(transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)))
+            let finalText = lock.withLock { $0.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            complete(with: .success(finalText))
 
         case "task-failed":
-            // Error occurred
-            let message = (json["payload"] as? [String: Any])?["message"] as? String ?? "Unknown error"
-            complete(with: .failure(STTError.transcriptionFailed(message)))
+            complete(with: .failure(STTError.transcriptionFailed(extractDashScopeErrorMessage(from: json))))
 
         default:
             break
         }
     }
 
-    private func handleTimeout() {
-        if !isCompleted {
-            complete(with: .failure(STTError.transcriptionFailed("Transcription timeout")))
-        }
-    }
-
     private func complete(with result: Result<String, Error>) {
-        guard !isCompleted else { return }
-        isCompleted = true
+        let resources: (Task<Void, Never>?, URLSessionWebSocketTask?, URLSession?)? = lock.withLock { state in
+            guard !state.isCompleted else { return nil }
+            state.isCompleted = true
+            let timeoutTask = state.timeoutTask
+            let ws = state.webSocket
+            let session = state.session
+            state.timeoutTask = nil
+            state.webSocket = nil
+            state.session = nil
+            return (timeoutTask, ws, session)
+        }
 
-        timeoutTimer?.invalidate()
-        timeoutTimer = nil
+        guard let (timeoutTask, ws, session) = resources else { return }
 
-        webSocket?.cancel(with: .normalClosure, reason: nil)
+        timeoutTask?.cancel()
+        ws?.cancel(with: .normalClosure, reason: nil)
         session?.invalidateAndCancel()
 
-        DispatchQueue.main.async {
-            self.completion(result)
-        }
+        completion(result)
     }
 
     // MARK: - URLSessionWebSocketDelegate
 
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        // Connection opened
-    }
-
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        if !isCompleted && transcribedText.isEmpty {
+        let shouldFail = lock.withLock { !$0.isCompleted && $0.transcribedText.isEmpty }
+        if shouldFail {
             let reasonString = reason.flatMap { String(data: $0, encoding: .utf8) } ?? "Connection closed"
             complete(with: .failure(STTError.transcriptionFailed(reasonString)))
         }
     }
 }
 
-// MARK: - Realtime WebSocket Session (for streaming)
+// MARK: - Realtime WebSocket Session (Thread-safe streaming)
 
-private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
+private final class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private struct State {
+        var isCompleted = false
+        var isReady = false
+        var terminalError: Error?
+        var readyContinuation: CheckedContinuation<Void, Error>?
+        var pendingAudioChunks: [Data] = []
+        var sentenceIndex = 0
+        var timeoutTask: Task<Void, Never>?
+        var webSocket: URLSessionWebSocketTask?
+        var session: URLSession?
+    }
+
     private let endpoint: String
     private let apiKey: String
     private let model: String
     private let timeout: TimeInterval
+    private let taskId: String = UUID().uuidString
 
-    private var webSocket: URLSessionWebSocketTask?
-    private var session: URLSession?
-    private var taskId: String = UUID().uuidString
-    private var sentenceIndex = 0
-    private var isCompleted = false
-    private var timeoutTimer: Timer?
-
-    // Ready state management
-    private var isReady = false
-    private var readyContinuation: CheckedContinuation<Void, Error>?
-    private var pendingAudioChunks: [Data] = []
+    private let lock = OSAllocatedUnfairLock(initialState: State())
 
     // Callbacks
     private let onPartialResult: (STTPartialResult) -> Void
@@ -459,7 +501,7 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
 
     func start() {
         guard let url = URL(string: endpoint) else {
-            onError(STTError.invalidURL)
+            complete(with: .failure(STTError.invalidURL))
             return
         }
 
@@ -468,39 +510,77 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
 
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = timeout
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        let urlSession = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        let ws = urlSession.webSocketTask(with: request)
 
-        webSocket = session?.webSocketTask(with: request)
-        webSocket?.resume()
-
-        // Start timeout timer
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.timeoutTimer = Timer.scheduledTimer(withTimeInterval: self.timeout, repeats: false) { [weak self] _ in
-                self?.handleTimeout()
-            }
+        let timeoutDuration = timeout
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutDuration))
+            guard !Task.isCancelled else { return }
+            self?.complete(with: .failure(STTError.transcriptionFailed("Transcription timeout")))
         }
 
+        let started = lock.withLock { state -> Bool in
+            guard !state.isCompleted else { return false }
+            state.session = urlSession
+            state.webSocket = ws
+            state.timeoutTask = timeoutTask
+            return true
+        }
+
+        guard started else {
+            timeoutTask.cancel()
+            ws.cancel(with: .normalClosure, reason: nil)
+            urlSession.invalidateAndCancel()
+            return
+        }
+
+        ws.resume()
         receiveMessage()
         sendRunTask()
     }
 
     func waitForReady() async throws {
-        if isReady { return }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            enum Action {
+                case resumeSuccess
+                case resumeFailure(Error)
+                case wait
+            }
 
-        try await withCheckedThrowingContinuation { continuation in
-            self.readyContinuation = continuation
+            let action: Action = lock.withLock { state in
+                if state.isCompleted {
+                    return .resumeFailure(state.terminalError ?? CancellationError())
+                }
+                if state.isReady {
+                    return .resumeSuccess
+                }
+                state.readyContinuation = continuation
+                return .wait
+            }
+
+            switch action {
+            case .resumeSuccess:
+                continuation.resume()
+            case .resumeFailure(let error):
+                continuation.resume(throwing: error)
+            case .wait:
+                break
+            }
         }
     }
 
     func sendAudio(_ data: Data) {
-        guard isReady else {
-            // Buffer audio until ready
-            pendingAudioChunks.append(data)
-            return
+        let wsToSend: URLSessionWebSocketTask? = lock.withLock { state in
+            guard !state.isCompleted else { return nil }
+            if !state.isReady {
+                state.pendingAudioChunks.append(data)
+                return nil
+            }
+            return state.webSocket
         }
 
-        webSocket?.send(.data(data)) { [weak self] error in
+        wsToSend?.send(.data(data)) { [weak self] error in
             if let error = error {
                 self?.complete(with: .failure(STTError.networkError(error)))
             }
@@ -509,6 +589,10 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
 
     func finishAudio() {
         sendFinishTask()
+    }
+
+    func cancel() {
+        complete(with: .failure(CancellationError()), notifyCallbacks: false)
     }
 
     private func sendRunTask() {
@@ -538,7 +622,8 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
             return
         }
 
-        webSocket?.send(.string(jsonString)) { [weak self] error in
+        let ws = lock.withLock { $0.webSocket }
+        ws?.send(.string(jsonString)) { [weak self] error in
             if let error = error {
                 self?.complete(with: .failure(STTError.networkError(error)))
             }
@@ -562,12 +647,17 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
             return
         }
 
-        webSocket?.send(.string(jsonString)) { _ in }
+        let ws = lock.withLock { $0.webSocket }
+        ws?.send(.string(jsonString)) { _ in }
     }
 
     private func receiveMessage() {
-        webSocket?.receive { [weak self] result in
-            guard let self = self, !self.isCompleted else { return }
+        let (completed, ws) = lock.withLock { ($0.isCompleted, $0.webSocket) }
+        guard !completed, let ws else { return }
+
+        ws.receive { [weak self] result in
+            guard let self else { return }
+            guard !self.lock.withLock({ $0.isCompleted }) else { return }
 
             switch result {
             case .success(let message):
@@ -584,9 +674,7 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
                 self.receiveMessage()
 
             case .failure(let error):
-                if !self.isCompleted {
-                    self.complete(with: .failure(STTError.networkError(error)))
-                }
+                self.complete(with: .failure(STTError.networkError(error)))
             }
         }
     }
@@ -601,39 +689,51 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
 
         switch event {
         case "task-started":
-            // Ready to send audio - notify waitForReady
-            isReady = true
-            readyContinuation?.resume()
-            readyContinuation = nil
-
-            // Send any buffered audio
-            for chunk in pendingAudioChunks {
-                sendAudio(chunk)
+            let (readyCont, bufferedChunks, ws) = lock.withLock { state -> (CheckedContinuation<Void, Error>?, [Data], URLSessionWebSocketTask?) in
+                guard !state.isCompleted else { return (nil, [], nil) }
+                state.isReady = true
+                let cont = state.readyContinuation
+                state.readyContinuation = nil
+                let chunks = state.pendingAudioChunks
+                state.pendingAudioChunks.removeAll()
+                return (cont, chunks, state.webSocket)
             }
-            pendingAudioChunks.removeAll()
+
+            readyCont?.resume()
+            for chunk in bufferedChunks {
+                ws?.send(.data(chunk)) { [weak self] error in
+                    if let error = error {
+                        self?.complete(with: .failure(STTError.networkError(error)))
+                    }
+                }
+            }
 
         case "result-generated":
-            // Extract transcription result
             if let payload = json["payload"] as? [String: Any],
                let output = payload["output"] as? [String: Any],
                let sentence = output["sentence"] as? [String: Any],
                let sentenceText = sentence["text"] as? String,
-               let sentenceEnd = sentence["sentence_end"] as? Bool {
-                if sentenceEnd && !sentenceText.isEmpty {
-                    // Emit partial result for completed sentence
+               let sentenceEnd = sentence["sentence_end"] as? Bool,
+               sentenceEnd,
+               !sentenceText.isEmpty {
+                let idx: Int? = lock.withLock { state in
+                    guard !state.isCompleted else { return nil }
+                    let current = state.sentenceIndex
+                    state.sentenceIndex += 1
+                    return current
+                }
+                if let idx {
                     let partial = STTPartialResult(
                         text: sentenceText,
                         isFinal: true,
-                        sentenceIndex: sentenceIndex,
+                        sentenceIndex: idx,
                         isComplete: false
                     )
                     onPartialResult(partial)
-                    sentenceIndex += 1
                 }
             }
 
         case "task-finished":
-            // Emit completion signal
             let final = STTPartialResult(
                 text: "",
                 isFinal: true,
@@ -644,49 +744,57 @@ private class RealtimeWebSocketSession: NSObject, URLSessionWebSocketDelegate {
             complete(with: .success(()))
 
         case "task-failed":
-            let message = (json["payload"] as? [String: Any])?["message"] as? String ?? "Unknown error"
-            complete(with: .failure(STTError.transcriptionFailed(message)))
+            complete(with: .failure(STTError.transcriptionFailed(extractDashScopeErrorMessage(from: json))))
 
         default:
             break
         }
     }
 
-    private func handleTimeout() {
-        if !isCompleted {
-            complete(with: .failure(STTError.transcriptionFailed("Transcription timeout")))
+    private func complete(with result: Result<Void, Error>, notifyCallbacks: Bool = true) {
+        let extracted: (Task<Void, Never>?, URLSessionWebSocketTask?, URLSession?, CheckedContinuation<Void, Error>?)? = lock.withLock { state in
+            guard !state.isCompleted else { return nil }
+            state.isCompleted = true
+            if case .failure(let error) = result {
+                state.terminalError = error
+            }
+            let timeoutTask = state.timeoutTask
+            let ws = state.webSocket
+            let session = state.session
+            let readyCont = state.readyContinuation
+            state.timeoutTask = nil
+            state.webSocket = nil
+            state.session = nil
+            state.readyContinuation = nil
+            state.pendingAudioChunks.removeAll()
+            return (timeoutTask, ws, session, readyCont)
         }
-    }
 
-    private func complete(with result: Result<Void, Error>) {
-        guard !isCompleted else { return }
-        isCompleted = true
+        guard let (timeoutTask, ws, session, readyCont) = extracted else { return }
 
-        timeoutTimer?.invalidate()
-        timeoutTimer = nil
-
-        webSocket?.cancel(with: .normalClosure, reason: nil)
+        timeoutTask?.cancel()
+        ws?.cancel(with: .normalClosure, reason: nil)
         session?.invalidateAndCancel()
 
         switch result {
         case .success:
-            onComplete()
+            readyCont?.resume()
+            if notifyCallbacks {
+                onComplete()
+            }
         case .failure(let error):
-            // Also fail the ready continuation if waiting
-            readyContinuation?.resume(throwing: error)
-            readyContinuation = nil
-            onError(error)
+            readyCont?.resume(throwing: error)
+            if notifyCallbacks {
+                onError(error)
+            }
         }
     }
 
     // MARK: - URLSessionWebSocketDelegate
 
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        // Connection opened
-    }
-
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        if !isCompleted {
+        let shouldFail = lock.withLock { !$0.isCompleted }
+        if shouldFail {
             let reasonString = reason.flatMap { String(data: $0, encoding: .utf8) } ?? "Connection closed unexpectedly"
             complete(with: .failure(STTError.transcriptionFailed(reasonString)))
         }

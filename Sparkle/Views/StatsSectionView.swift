@@ -1,59 +1,11 @@
 //
-//  HomeView.swift
+//  StatsSectionView.swift
 //  Sparkle
 //
-//  Home view displaying statistics and summary information
+//  Reusable statistics section and card views
 //
 
 import SwiftUI
-import SwiftData
-
-struct HomeView: View {
-    @Query(sort: \Recording.createdAt, order: .reverse)
-    private var recordings: [Recording]
-
-    private var allTimeStats: RecordingStatistics {
-        RecordingStatistics(recordings: recordings)
-    }
-
-    private var thisMonthRecordings: [Recording] {
-        recordings.filter { recording in
-            Calendar.current.isDate(recording.createdAt, equalTo: Date(), toGranularity: .month)
-        }
-    }
-
-    private var thisMonthStats: RecordingStatistics {
-        RecordingStatistics(recordings: thisMonthRecordings)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                // All Time Section
-                StatsSectionView(
-                    title: "All Time",
-                    icon: "chart.bar.fill",
-                    stats: allTimeStats,
-                    recordingCount: recordings.count
-                )
-
-                // This Month Section
-                StatsSectionView(
-                    title: "This Month",
-                    icon: "calendar",
-                    stats: thisMonthStats,
-                    recordingCount: thisMonthRecordings.count
-                )
-
-                Spacer()
-            }
-            .padding()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-// MARK: - Stats Section View
 
 struct StatsSectionView: View {
     let title: String
@@ -63,7 +15,6 @@ struct StatsSectionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Section Header
             HStack {
                 Image(systemName: icon)
                     .foregroundStyle(.secondary)
@@ -71,7 +22,6 @@ struct StatsSectionView: View {
                     .font(.headline)
             }
 
-            // Stats Grid
             LazyVGrid(columns: [
                 GridItem(.flexible()),
                 GridItem(.flexible())
@@ -118,8 +68,6 @@ struct StatsSectionView: View {
     }
 }
 
-// MARK: - Stat Card View
-
 struct StatCardView: View {
     let title: String
     let value: String
@@ -148,10 +96,4 @@ struct StatCardView: View {
         .background(.background)
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
-}
-
-#Preview {
-    HomeView()
-        .modelContainer(for: Recording.self, inMemory: true)
-        .frame(width: 280)
 }

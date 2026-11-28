@@ -76,7 +76,7 @@ struct RecordingWidgetView: View {
     @ViewBuilder
     private var widgetContent: some View {
         switch recordingManager.state {
-        case .recording:
+        case .starting, .recording:
             recordingContent
         case .processing:
             processingContent

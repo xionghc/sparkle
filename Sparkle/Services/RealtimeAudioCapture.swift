@@ -6,17 +6,20 @@
 //
 
 @preconcurrency import AVFoundation
-import Combine
 import os
 
 /// Real-time audio capture that outputs PCM buffer stream while saving to local file
 @MainActor
-final class RealtimeAudioCapture: ObservableObject {
+final class RealtimeAudioCapture {
     private let audioEngine = AVAudioEngine()
 
-    // Thread-safe state accessed from the audio tap callback
+    // Dedicated serial queue for disk I/O and resampling off the CoreAudio real-time thread
+    private let processingQueue = DispatchQueue(label: "com.sparkle.realtime-audio-processing", qos: .userInitiated)
+
+    // Thread-safe state accessed from the audio tap and processing queue
     private nonisolated(unsafe) var _isCapturing = false
     private nonisolated(unsafe) var _audioFile: AVAudioFile?
+    private nonisolated(unsafe) var _lastAmplitudeTimestamp: CFAbsoluteTime = 0
     private let lock = OSAllocatedUnfairLock()
 
     private var isCapturing: Bool {
@@ -31,9 +34,11 @@ final class RealtimeAudioCapture: ObservableObject {
     private let sttSampleRate: Double = 16000     // Aliyun ASR requirement
     private let channels: AVAudioChannelCount = 1
 
-    // Amplitude monitoring
-    @Published var currentAmplitude: Float = 0
-    @Published var recordingDuration: TimeInterval = 0
+    // Amplitude & duration monitoring
+    private(set) var currentAmplitude: Float = 0
+    private(set) var recordingDuration: TimeInterval = 0
+    var onAmplitudeUpdate: ((Float) -> Void)?
+
     private var startTime: Date?
     private var durationTimer: Timer?
 
@@ -80,7 +85,10 @@ final class RealtimeAudioCapture: ObservableObject {
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
         ]
         let file = try AVAudioFile(forWriting: fileURL, settings: fileSettings)
-        lock.withLock { _audioFile = file }
+        lock.withLock {
+            _audioFile = file
+            _lastAmplitudeTimestamp = 0
+        }
 
         // Format for STT (16kHz, mono, 16-bit PCM)
         guard let sttFormat = AVAudioFormat(
@@ -89,11 +97,17 @@ final class RealtimeAudioCapture: ObservableObject {
             channels: channels,
             interleaved: true
         ) else {
+            lock.withLock { _audioFile = nil }
+            try? FileManager.default.removeItem(at: fileURL)
+            savedFileURL = nil
             throw RealtimeAudioCaptureError.invalidAudioFormat
         }
 
         // Audio converter for resampling to 16kHz
         guard let converter = AVAudioConverter(from: hardwareFormat, to: sttFormat) else {
+            lock.withLock { _audioFile = nil }
+            try? FileManager.default.removeItem(at: fileURL)
+            savedFileURL = nil
             throw RealtimeAudioCaptureError.converterCreationFailed
         }
 
@@ -102,40 +116,59 @@ final class RealtimeAudioCapture: ObservableObject {
         startDurationTimer()
 
         return AsyncThrowingStream { [weak self] continuation in
-            self?.streamContinuation = continuation
+            guard let self else {
+                continuation.finish()
+                return
+            }
+            self.streamContinuation = continuation
 
-            // Install tap to capture audio buffers
-            // Note: This callback runs on a real-time audio thread
+            // Install tap to capture audio buffers.
+            // Keep the real-time audio callback lock-free and allocation-light:
+            // copy the buffer and offload file I/O + resampling to processingQueue.
             inputNode.installTap(onBus: 0, bufferSize: 4096, format: hardwareFormat) { [weak self] buffer, _ in
-                guard let self = self else { return }
-
-                // Check capturing state thread-safely
+                guard let self else { return }
                 guard self.lock.withLock({ self._isCapturing }) else { return }
+                guard let copiedBuffer = Self.copyPCMBuffer(buffer) else { return }
 
-                // 1. Write to local file (original quality) — thread-safe via lock
-                self.lock.withLock {
+                self.processingQueue.async { [weak self] in
+                    guard let self else { return }
+                    guard self.lock.withLock({ self._isCapturing }) else { return }
+
+                    // 1. Write to local file on serial processingQueue (off real-time audio thread)
                     do {
-                        try self._audioFile?.write(from: buffer)
+                        try self._audioFile?.write(from: copiedBuffer)
                     } catch {
                         print("Warning: Failed to write audio to file: \(error)")
                     }
-                }
 
-                // 2. Compute amplitude on audio thread, dispatch to MainActor
-                let amplitude = Self.computeAmplitude(buffer: buffer)
-                Task { @MainActor in
-                    self.currentAmplitude = amplitude
-                }
+                    // 2. Compute amplitude and throttle MainActor UI updates (~20 Hz)
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - self._lastAmplitudeTimestamp >= 0.05 {
+                        self._lastAmplitudeTimestamp = now
+                        let amplitude = Self.computeAmplitude(buffer: copiedBuffer)
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.currentAmplitude = amplitude
+                            self.onAmplitudeUpdate?(amplitude)
+                        }
+                    }
 
-                // 3. Convert to 16kHz PCM for STT (nonisolated, no shared state)
-                if let pcmData = Self.convertToSTTFormat(buffer: buffer, converter: converter, targetFormat: sttFormat) {
-                    continuation.yield(pcmData)
+                    // 3. Convert to 16kHz PCM for STT
+                    if let pcmData = Self.convertToSTTFormat(
+                        buffer: copiedBuffer,
+                        converter: converter,
+                        targetFormat: sttFormat
+                    ) {
+                        continuation.yield(pcmData)
+                    }
                 }
             }
 
             do {
-                try self?.audioEngine.start()
+                try self.audioEngine.start()
             } catch {
+                self.isCapturing = false
+                self.cleanup()
                 continuation.finish(throwing: RealtimeAudioCaptureError.engineStartFailed(error))
             }
 
@@ -147,12 +180,14 @@ final class RealtimeAudioCapture: ObservableObject {
         }
     }
 
-    /// Stop capturing and return the saved file URL
+    /// Stop capturing and return the saved file URL (flushed and closed on disk)
     func stopCapturing() -> URL? {
         guard isCapturing else { return nil }
 
         isCapturing = false
         recordingDuration = Date().timeIntervalSince(startTime ?? Date())
+        currentAmplitude = 0
+        onAmplitudeUpdate?(0)
 
         // Finish the stream
         streamContinuation?.finish()
@@ -168,6 +203,8 @@ final class RealtimeAudioCapture: ObservableObject {
         guard isCapturing else { return }
 
         isCapturing = false
+        currentAmplitude = 0
+        onAmplitudeUpdate?(0)
 
         // Finish with cancellation
         streamContinuation?.finish(throwing: CancellationError())
@@ -185,12 +222,14 @@ final class RealtimeAudioCapture: ObservableObject {
     private func cleanup() {
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
-        lock.withLock { _audioFile = nil }
+        // Drain pending writes on processingQueue before releasing AVAudioFile
+        processingQueue.sync {
+            self._audioFile = nil
+        }
         stopDurationTimer()
     }
 
     private func startDurationTimer() {
-        // Timer callback is @Sendable; use assumeIsolated since we know we're on MainActor
         durationTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self = self, let startTime = self.startTime else { return }
@@ -204,12 +243,35 @@ final class RealtimeAudioCapture: ObservableObject {
         durationTimer = nil
     }
 
+    /// Deep-copy an AVAudioPCMBuffer for safe handoff off the real-time audio thread
+    private nonisolated static func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard buffer.frameLength > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
+            return nil
+        }
+        copy.frameLength = buffer.frameLength
+
+        let srcBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
+        let dstBuffers = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        let count = min(srcBuffers.count, dstBuffers.count)
+
+        for i in 0..<count {
+            if let srcData = srcBuffers[i].mData, let dstData = dstBuffers[i].mData {
+                let byteCount = min(Int(srcBuffers[i].mDataByteSize), Int(dstBuffers[i].mDataByteSize))
+                memcpy(dstData, srcData, byteCount)
+                dstBuffers[i].mDataByteSize = UInt32(byteCount)
+            }
+        }
+
+        return copy
+    }
+
     /// Compute amplitude from audio buffer — safe to call from any thread
     private nonisolated static func computeAmplitude(buffer: AVAudioPCMBuffer) -> Float {
-        guard let channelData = buffer.floatChannelData else { return 0 }
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0, let channelData = buffer.floatChannelData else { return 0 }
 
         let channelDataValue = channelData.pointee
-        let frameLength = Int(buffer.frameLength)
 
         var sum: Float = 0
         for i in 0..<frameLength {
@@ -220,15 +282,17 @@ final class RealtimeAudioCapture: ObservableObject {
         return min(1.0, average * 2)
     }
 
-    /// Convert audio buffer to STT format — safe to call from any thread (no shared state)
+    /// Convert audio buffer to STT format — called serially on processingQueue
     private nonisolated static func convertToSTTFormat(
         buffer: AVAudioPCMBuffer,
         converter: AVAudioConverter,
         targetFormat: AVAudioFormat
     ) -> Data? {
-        // Calculate output frame capacity based on sample rate ratio
+        guard buffer.frameLength > 0 else { return nil }
+
+        // Calculate output frame capacity with ceiling + headroom to avoid truncating tail frames
         let ratio = targetFormat.sampleRate / buffer.format.sampleRate
-        let outputFrameCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio)
+        let outputFrameCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 1
 
         guard outputFrameCapacity > 0,
               let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputFrameCapacity) else {
@@ -238,10 +302,8 @@ final class RealtimeAudioCapture: ObservableObject {
         var error: NSError?
         var inputBufferConsumed = false
 
-        // Use nonisolated(unsafe) since the converter callback is called synchronously
-        // and the buffer is valid for the duration of the call
         nonisolated(unsafe) let inputBuffer = buffer
-        converter.convert(to: outputBuffer, error: &error) { inNumPackets, outStatus in
+        converter.convert(to: outputBuffer, error: &error) { _, outStatus in
             if inputBufferConsumed {
                 outStatus.pointee = .noDataNow
                 return nil

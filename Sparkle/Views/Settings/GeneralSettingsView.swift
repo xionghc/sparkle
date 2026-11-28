@@ -6,10 +6,13 @@
 //
 
 import SwiftUI
+import AppKit
 
 struct GeneralSettingsView: View {
+    @Environment(HotkeyManager.self) private var hotkeyManager
     @Bindable private var settings = AppSettings.shared
     @State private var showingResetAlert = false
+    @State private var isAccessibilityEnabled = ClipboardManager.shared.isAccessibilityEnabled
 
     // STT Test State
     @State private var isTestingSTT = false
@@ -43,9 +46,16 @@ struct GeneralSettingsView: View {
             Button("Cancel", role: .cancel) { }
             Button("Reset", role: .destructive) {
                 settings.resetToDefaults()
+                hotkeyManager.updateMonitoring()
             }
         } message: {
             Text("Are you sure you want to reset all settings to default values?")
+        }
+        .onChange(of: settings.enableHotkeys) { _, _ in
+            hotkeyManager.updateMonitoring()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            isAccessibilityEnabled = ClipboardManager.shared.isAccessibilityEnabled
         }
     }
 
@@ -58,7 +68,8 @@ struct GeneralSettingsView: View {
                 set: { settings.sttProvider = $0 }
             )) {
                 ForEach(STTProvider.allCases) { provider in
-                    Text(provider.rawValue).tag(provider)
+                    Text(provider == .localWhisper ? "\(provider.rawValue) (Coming Soon)" : provider.rawValue)
+                        .tag(provider)
                 }
             }
 
@@ -284,8 +295,10 @@ struct GeneralSettingsView: View {
                 .foregroundStyle(.secondary)
 
             if settings.autoPasteEnabled {
+                Toggle("Restore original clipboard after auto-paste", isOn: $settings.restoreClipboardAfterPaste)
+
                 HStack {
-                    if ClipboardManager.shared.isAccessibilityEnabled {
+                    if isAccessibilityEnabled {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                         Text("Accessibility permission granted")
@@ -298,6 +311,7 @@ struct GeneralSettingsView: View {
                         Spacer()
                         Button("Authorize") {
                             _ = ClipboardManager.shared.checkAccessibilityPermissions(forcePrompt: true)
+                            isAccessibilityEnabled = ClipboardManager.shared.isAccessibilityEnabled
                         }
                         .buttonStyle(.bordered)
                     }
@@ -401,5 +415,6 @@ struct GeneralSettingsView: View {
 
 #Preview {
     GeneralSettingsView()
+        .environment(HotkeyManager())
         .frame(width: 500, height: 600)
 }

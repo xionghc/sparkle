@@ -19,15 +19,22 @@ final class ClipboardManager {
 
     /// Copies text to the clipboard
     func copy(text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
     }
 
     /// Copies text to clipboard and simulates Cmd+V to paste at cursor position
-    func pasteAtCursor(text: String) {
+    func pasteAtCursor(text: String, restoreOriginal: Bool = AppSettings.shared.restoreClipboardAfterPaste) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        let pasteboard = NSPasteboard.general
+        let savedItems = restoreOriginal ? snapshotPasteboard(pasteboard) : nil
+
         // First, copy to clipboard
         copy(text: text)
+        let changeCountAfterCopy = pasteboard.changeCount
 
         // Check accessibility permissions before attempting to paste
         guard checkAccessibilityPermissions() else {
@@ -38,7 +45,40 @@ final class ClipboardManager {
         // Small delay to ensure clipboard is updated
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
             self.simulatePaste()
+
+            // Optionally restore user's original clipboard after paste completes
+            if let savedItems, !savedItems.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    guard pasteboard.changeCount == changeCountAfterCopy else { return }
+                    self.restorePasteboard(pasteboard, items: savedItems)
+                }
+            }
         }
+    }
+
+    private func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
+        guard let items = pasteboard.pasteboardItems else { return [] }
+        return items.compactMap { item in
+            var dict: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    dict[type] = data
+                }
+            }
+            return dict.isEmpty ? nil : dict
+        }
+    }
+
+    private func restorePasteboard(_ pasteboard: NSPasteboard, items: [[NSPasteboard.PasteboardType: Data]]) {
+        pasteboard.clearContents()
+        let restoredItems: [NSPasteboardItem] = items.map { entry in
+            let item = NSPasteboardItem()
+            for (type, data) in entry {
+                item.setData(data, forType: type)
+            }
+            return item
+        }
+        pasteboard.writeObjects(restoredItems)
     }
 
     /// Checks if accessibility permissions are granted, prompts user if not

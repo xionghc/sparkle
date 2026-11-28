@@ -11,6 +11,23 @@ final class DeepgramService: STTServiceProtocol {
     private let apiKey: String
     private let apiURL = "https://api.deepgram.com/v1/listen"
 
+    private struct DeepgramResponse: Decodable {
+        struct Results: Decodable {
+            struct Channel: Decodable {
+                struct Alternative: Decodable {
+                    let transcript: String
+                }
+                let alternatives: [Alternative]
+            }
+            let channels: [Channel]
+        }
+        let results: Results
+    }
+
+    private struct DeepgramError: Decodable {
+        let err_msg: String
+    }
+
     init(apiKey: String) {
         self.apiKey = apiKey
     }
@@ -26,11 +43,11 @@ final class DeepgramService: STTServiceProtocol {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 120
         request.setValue("Token \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("audio/m4a", forHTTPHeaderField: "Content-Type")
 
         do {
-            // Stream file directly instead of loading into memory
             let (data, response) = try await URLSession.shared.upload(for: request, fromFile: audioURL)
 
             guard let httpResponse = response as? HTTPURLResponse else {
@@ -38,21 +55,14 @@ final class DeepgramService: STTServiceProtocol {
             }
 
             guard httpResponse.statusCode == 200 else {
-                if let errorJson = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let message = errorJson["err_msg"] as? String {
-                    throw STTError.transcriptionFailed(message)
+                if let errorBody = try? JSONDecoder().decode(DeepgramError.self, from: data) {
+                    throw STTError.transcriptionFailed(errorBody.err_msg)
                 }
                 throw STTError.transcriptionFailed("HTTP \(httpResponse.statusCode)")
             }
 
-            // Parse Deepgram response
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let results = json["results"] as? [String: Any],
-                  let channels = results["channels"] as? [[String: Any]],
-                  let firstChannel = channels.first,
-                  let alternatives = firstChannel["alternatives"] as? [[String: Any]],
-                  let firstAlternative = alternatives.first,
-                  let transcript = firstAlternative["transcript"] as? String else {
+            guard let decoded = try? JSONDecoder().decode(DeepgramResponse.self, from: data),
+                  let transcript = decoded.results.channels.first?.alternatives.first?.transcript else {
                 throw STTError.invalidResponse
             }
 

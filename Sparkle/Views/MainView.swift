@@ -23,7 +23,6 @@ enum SidebarItem: String, CaseIterable, Identifiable {
 }
 
 struct MainView: View {
-    @Environment(\.modelContext) private var modelContext
     @Environment(\.openWindow) private var openWindow
     @Environment(RecordingManager.self) private var recordingManager
     @Environment(HotkeyManager.self) private var hotkeyManager
@@ -62,58 +61,6 @@ struct MainView: View {
             }
         }
         .navigationTitle("Sparkle")
-        .onAppear {
-            recordingManager.setModelContext(modelContext)
-            setupHotkeyCallbacks()
-            hotkeyManager.setupGlobalMonitor()
-        }
-        .onDisappear {
-            hotkeyManager.stopMonitoring()
-        }
-    }
-
-    private func setupHotkeyCallbacks() {
-        hotkeyManager.onStartHoldRecording = { [weak recordingManager] in
-            recordingManager?.startHoldRecording()
-            showRecordingWidget()
-        }
-
-        hotkeyManager.onStopHoldRecording = { [weak recordingManager] in
-            recordingManager?.stopHoldRecording()
-        }
-
-        hotkeyManager.onToggleHandsFreeRecording = { [weak recordingManager] in
-            if recordingManager?.isRecording == false {
-                showRecordingWidget()
-            }
-            recordingManager?.toggleHandsFreeRecording()
-        }
-
-        hotkeyManager.onStartHandsFreeRecording = { [weak recordingManager] in
-            if recordingManager?.isRecording == false {
-                showRecordingWidget()
-                recordingManager?.toggleHandsFreeRecording()
-            }
-        }
-
-        // Single fn press to stop hands-free recording
-        hotkeyManager.onStopHandsFreeWithSingleFn = { [weak recordingManager] in
-            if recordingManager?.isRecording == true && recordingManager?.isHandsFreeMode == true {
-                recordingManager?.stopRecording()
-            }
-        }
-    }
-
-    private func showRecordingWidget() {
-        // Try to find and show the recording widget window
-        for window in NSApp.windows {
-            if window.title == "Recording" {
-                window.makeKeyAndOrderFront(nil)
-                return
-            }
-        }
-        // Post notification to open window
-        NotificationCenter.default.post(name: .openRecordingWidget, object: nil)
     }
 
     private var sidebarHeader: some View {

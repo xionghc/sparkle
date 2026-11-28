@@ -78,10 +78,14 @@ struct RecordingStatistics {
         formatDuration(timeSaved)
     }
 
-    var formattedWordCount: String {
+    private static let decimalFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: totalWordCount)) ?? "\(totalWordCount)"
+        return formatter
+    }()
+
+    var formattedWordCount: String {
+        Self.decimalFormatter.string(from: NSNumber(value: totalWordCount)) ?? "\(totalWordCount)"
     }
 
     var formattedWordsPerMinute: String {

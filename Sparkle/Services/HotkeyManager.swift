@@ -12,7 +12,6 @@
 import Foundation
 import AppKit
 import Carbon.HIToolbox
-import Combine
 import Observation
 
 @MainActor
@@ -27,7 +26,6 @@ final class HotkeyManager {
     private var flagsMonitor: Any?
 
     private var lastFnPressTime: Date?
-    private var fnPressStartTime: Date?
     private var holdTimer: Timer?
 
     private let doublePressThreshold: TimeInterval = 0.3
@@ -45,6 +43,7 @@ final class HotkeyManager {
     init() {}
 
     func setupGlobalMonitor() {
+        stopMonitoring()
         guard settings.enableHotkeys else { return }
 
         // Monitor for flags changed (fn key)
@@ -140,7 +139,6 @@ final class HotkeyManager {
         }
 
         lastFnPressTime = now
-        fnPressStartTime = now
 
         // Start timer to detect hold (for short recording mode)
         holdTimer?.invalidate()

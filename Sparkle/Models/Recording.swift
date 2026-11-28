@@ -31,10 +31,25 @@ final class Recording {
     }
 
     var title: String {
-        // Generate a title from the first few words of the polished text
-        let text = polishedText.isEmpty ? originalTranscript : polishedText
-        let words = text.split(separator: " ").prefix(5).joined(separator: " ")
-        return words.isEmpty ? "Untitled Recording" : words + (text.split(separator: " ").count > 5 ? "..." : "")
+        // Generate a concise title supporting both CJK and space-delimited languages
+        let raw = (polishedText.isEmpty ? originalTranscript : polishedText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\n", with: " ")
+
+        guard !raw.isEmpty else { return "Untitled Recording" }
+
+        let maxCharacters = 32
+        if raw.count <= maxCharacters {
+            return raw
+        }
+
+        // For space-delimited text, prefer truncating at a word boundary within the character budget
+        let prefixText = String(raw.prefix(maxCharacters))
+        if let lastSpace = prefixText.lastIndex(of: " "),
+           prefixText.distance(from: prefixText.startIndex, to: lastSpace) >= 12 {
+            return String(prefixText[..<lastSpace]) + "..."
+        }
+        return prefixText + "..."
     }
 
     private static let dateTimeFormatter: DateFormatter = {

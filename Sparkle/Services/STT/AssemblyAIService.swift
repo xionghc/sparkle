@@ -12,6 +12,21 @@ final class AssemblyAIService: STTServiceProtocol {
     private let uploadURL = "https://api.assemblyai.com/v2/upload"
     private let transcriptURL = "https://api.assemblyai.com/v2/transcript"
 
+    private struct UploadResponse: Decodable {
+        let upload_url: String
+    }
+
+    private struct CreateTranscriptRequest: Encodable {
+        let audio_url: String
+    }
+
+    private struct TranscriptResponse: Decodable {
+        let id: String?
+        let status: String?
+        let text: String?
+        let error: String?
+    }
+
     init(apiKey: String) {
         self.apiKey = apiKey
     }
@@ -21,13 +36,8 @@ final class AssemblyAIService: STTServiceProtocol {
             throw STTError.invalidAPIKey
         }
 
-        // Step 1: Upload the audio file
         let uploadedURL = try await uploadAudio(audioURL: audioURL)
-
-        // Step 2: Create transcription request
         let transcriptID = try await createTranscript(audioURL: uploadedURL)
-
-        // Step 3: Poll for completion
         return try await pollForResult(transcriptID: transcriptID)
     }
 
@@ -38,23 +48,23 @@ final class AssemblyAIService: STTServiceProtocol {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 120
         request.setValue(apiKey, forHTTPHeaderField: "Authorization")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
 
-        // Stream file directly instead of loading into memory
         let (data, response) = try await URLSession.shared.upload(for: request, fromFile: audioURL)
 
         guard let httpResponse = response as? HTTPURLResponse,
               httpResponse.statusCode == 200 else {
-            throw STTError.transcriptionFailed("Failed to upload audio")
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw STTError.transcriptionFailed("Failed to upload audio (HTTP \(code))")
         }
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let uploadURL = json["upload_url"] as? String else {
+        guard let decoded = try? JSONDecoder().decode(UploadResponse.self, from: data) else {
             throw STTError.invalidResponse
         }
 
-        return uploadURL
+        return decoded.upload_url
     }
 
     private func createTranscript(audioURL: String) async throws -> String {
@@ -64,21 +74,21 @@ final class AssemblyAIService: STTServiceProtocol {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 30
         request.setValue(apiKey, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        let body: [String: Any] = ["audio_url": audioURL]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONEncoder().encode(CreateTranscriptRequest(audio_url: audioURL))
 
         let (data, response) = try await URLSession.shared.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse,
               httpResponse.statusCode == 200 else {
-            throw STTError.transcriptionFailed("Failed to create transcript")
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw STTError.transcriptionFailed("Failed to create transcript (HTTP \(code))")
         }
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let transcriptID = json["id"] as? String else {
+        guard let decoded = try? JSONDecoder().decode(TranscriptResponse.self, from: data),
+              let transcriptID = decoded.id else {
             throw STTError.invalidResponse
         }
 
@@ -91,31 +101,46 @@ final class AssemblyAIService: STTServiceProtocol {
         }
 
         var request = URLRequest(url: url)
+        request.timeoutInterval = 30
         request.setValue(apiKey, forHTTPHeaderField: "Authorization")
 
-        let maxAttempts = 60  // 60 seconds timeout
+        let maxAttempts = 120  // Up to ~2 minutes for longer recordings
         var attempts = 0
 
         while attempts < maxAttempts {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            try Task.checkCancellation()
 
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let status = json["status"] as? String else {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw STTError.invalidResponse
+            }
+
+            // Retry transient rate-limit or server errors with backoff
+            if httpResponse.statusCode == 429 || (500...599).contains(httpResponse.statusCode) {
+                attempts += 1
+                try await Task.sleep(for: .seconds(2))
+                continue
+            }
+
+            guard httpResponse.statusCode == 200 else {
+                throw STTError.transcriptionFailed("Polling failed (HTTP \(httpResponse.statusCode))")
+            }
+
+            guard let decoded = try? JSONDecoder().decode(TranscriptResponse.self, from: data),
+                  let status = decoded.status else {
                 throw STTError.invalidResponse
             }
 
             switch status {
             case "completed":
-                guard let text = json["text"] as? String else {
+                guard let text = decoded.text else {
                     throw STTError.invalidResponse
                 }
                 return text
             case "error":
-                let error = json["error"] as? String ?? "Unknown error"
-                throw STTError.transcriptionFailed(error)
+                throw STTError.transcriptionFailed(decoded.error ?? "Unknown error")
             default:
-                // Still processing, wait and retry
-                try await Task.sleep(nanoseconds: 1_000_000_000)  // 1 second
+                try await Task.sleep(for: .seconds(1))
                 attempts += 1
             }
         }

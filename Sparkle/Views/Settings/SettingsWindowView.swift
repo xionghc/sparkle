@@ -56,4 +56,5 @@ struct SettingsWindowView: View {
 
 #Preview {
     SettingsWindowView()
+        .environment(HotkeyManager())
 }

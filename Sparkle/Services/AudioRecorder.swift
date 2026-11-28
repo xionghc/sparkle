@@ -7,26 +7,21 @@
 
 import Foundation
 import AVFoundation
-import Combine
 
 @MainActor
-final class AudioRecorder: NSObject, ObservableObject {
-    @Published var isRecording = false
-    @Published var amplitudeData: [Float] = []
-    @Published var currentAmplitude: Float = 0
-    @Published var recordingDuration: TimeInterval = 0
-    @Published var errorMessage: String?
+final class AudioRecorder: NSObject {
+    private(set) var isRecording = false
+    private(set) var currentAmplitude: Float = 0
+    private(set) var recordingDuration: TimeInterval = 0
+    private(set) var errorMessage: String?
+
+    var onAmplitudeUpdate: ((Float) -> Void)?
 
     private var audioRecorder: AVAudioRecorder?
     private var recordingURL: URL?
     private var startTime: Date?
     private var durationTimer: Timer?
     private var amplitudeTimer: Timer?
-
-    // Ring buffer for O(1) amplitude append/evict
-    private let maxAmplitudeSamples = 100
-    private var amplitudeRingBuffer: [Float] = []
-    private var ringBufferIndex = 0
 
     override init() {
         super.init()
@@ -45,7 +40,7 @@ final class AudioRecorder: NSObject, ObservableObject {
 
     func startRecording() async throws -> URL {
         // Request microphone permission
-        let permission = await requestMicrophonePermission()
+        let permission = await Self.requestMicrophonePermission()
         guard permission else {
             throw RecordingError.permissionDenied
         }
@@ -69,14 +64,13 @@ final class AudioRecorder: NSObject, ObservableObject {
         audioRecorder?.delegate = self
 
         guard audioRecorder?.record() == true else {
+            try? FileManager.default.removeItem(at: fileURL)
+            recordingURL = nil
             throw RecordingError.recordingFailed
         }
 
         isRecording = true
         startTime = Date()
-        amplitudeData = []
-        amplitudeRingBuffer = []
-        ringBufferIndex = 0
         errorMessage = nil
 
         // Start timers for duration and amplitude updates
@@ -92,6 +86,8 @@ final class AudioRecorder: NSObject, ObservableObject {
         stopTimers()
 
         isRecording = false
+        currentAmplitude = 0
+        onAmplitudeUpdate?(0)
         recordingDuration = Date().timeIntervalSince(startTime ?? Date())
 
         return url
@@ -110,13 +106,12 @@ final class AudioRecorder: NSObject, ObservableObject {
 
         isRecording = false
         recordingDuration = 0
-        amplitudeData = []
-        amplitudeRingBuffer = []
-        ringBufferIndex = 0
+        currentAmplitude = 0
+        onAmplitudeUpdate?(0)
         recordingURL = nil
     }
 
-    private func requestMicrophonePermission() async -> Bool {
+    static func requestMicrophonePermission() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             return true
@@ -163,24 +158,10 @@ final class AudioRecorder: NSObject, ObservableObject {
         recorder.updateMeters()
         let amplitude = recorder.averagePower(forChannel: 0)
 
-        // Normalize amplitude from dB (-160 to 0) to 0-1 range
-        let normalizedAmplitude = max(0, (amplitude + 50) / 50)
+        // Normalize amplitude from dB (-50 to 0) to 0-1 range
+        let normalizedAmplitude = max(0, min(1, (amplitude + 50) / 50))
         currentAmplitude = normalizedAmplitude
-
-        // Add to ring buffer for O(1) append/evict
-        if amplitudeRingBuffer.count < maxAmplitudeSamples {
-            amplitudeRingBuffer.append(normalizedAmplitude)
-        } else {
-            amplitudeRingBuffer[ringBufferIndex] = normalizedAmplitude
-        }
-        ringBufferIndex = (ringBufferIndex + 1) % maxAmplitudeSamples
-
-        // Publish ordered view of the ring buffer
-        if amplitudeRingBuffer.count < maxAmplitudeSamples {
-            amplitudeData = amplitudeRingBuffer
-        } else {
-            amplitudeData = Array(amplitudeRingBuffer[ringBufferIndex...]) + Array(amplitudeRingBuffer[..<ringBufferIndex])
-        }
+        onAmplitudeUpdate?(normalizedAmplitude)
     }
 
     func deleteRecording(at url: URL) {

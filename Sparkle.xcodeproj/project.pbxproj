@@ -35,10 +35,12 @@
 		025 /* SoundManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 127; };
 		026 /* AliyunASRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 128; };
 		027 /* RecordingStatistics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 129; };
-		028 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 130; };
+		028 /* StatsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 130; };
 		017 /* HistoryContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 117; };
 		018 /* HomeHeroView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 118; };
 		036 /* RealtimeAudioCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 138; };
+		037 /* KeychainHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 139; };
+		038 /* MultipartFormBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 140; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -75,8 +77,10 @@
 		127 /* SoundManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoundManager.swift; sourceTree = "<group>"; };
 		128 /* AliyunASRService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AliyunASRService.swift; sourceTree = "<group>"; };
 		129 /* RecordingStatistics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingStatistics.swift; sourceTree = "<group>"; };
-		130 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		130 /* StatsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsSectionView.swift; sourceTree = "<group>"; };
 		138 /* RealtimeAudioCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealtimeAudioCapture.swift; sourceTree = "<group>"; };
+		139 /* KeychainHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainHelper.swift; sourceTree = "<group>"; };
+		140 /* MultipartFormBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultipartFormBuilder.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -137,7 +141,7 @@
 			children = (
 				116 /* MainView.swift */,
 				120 /* MenuBarView.swift */,
-				130 /* HomeView.swift */,
+				130 /* StatsSectionView.swift */,
 				117 /* HistoryContentView.swift */,
 				118 /* HomeHeroView.swift */,
 				308 /* RecordingWidget */,
@@ -162,6 +166,7 @@
 			children = (
 				105 /* AudioRecorder.swift */,
 				106 /* HotkeyManager.swift */,
+				139 /* KeychainHelper.swift */,
 				113 /* LLMService.swift */,
 				138 /* RealtimeAudioCapture.swift */,
 				127 /* SoundManager.swift */,
@@ -201,6 +206,7 @@
 			isa = PBXGroup;
 			children = (
 				107 /* STTServiceProtocol.swift */,
+				140 /* MultipartFormBuilder.swift */,
 				108 /* OpenAIWhisperService.swift */,
 				109 /* LocalWhisperService.swift */,
 				110 /* DeepgramService.swift */,
@@ -302,7 +308,7 @@
 				025 /* SoundManager.swift in Sources */,
 				026 /* AliyunASRService.swift in Sources */,
 				027 /* RecordingStatistics.swift in Sources */,
-				028 /* HomeView.swift in Sources */,
+				028 /* StatsSectionView.swift in Sources */,
 				017 /* HistoryContentView.swift in Sources */,
 				018 /* HomeHeroView.swift in Sources */,
 				031 /* SettingsWindowView.swift in Sources */,
@@ -311,6 +317,8 @@
 				034 /* AboutView.swift in Sources */,
 				035 /* APITester.swift in Sources */,
 				036 /* RealtimeAudioCapture.swift in Sources */,
+				037 /* KeychainHelper.swift in Sources */,
+				038 /* MultipartFormBuilder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

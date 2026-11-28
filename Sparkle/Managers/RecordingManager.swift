@@ -2,17 +2,17 @@
 //  RecordingManager.swift
 //  Sparkle
 //
-//  Orchestrates the recording flow state machine with parallel pipeline support
+//  Orchestrates the recording flow state machine with realtime and file-based STT support
 //
 
 import Foundation
 import SwiftUI
 import SwiftData
-import Combine
 import Observation
 
 enum RecordingState {
     case idle
+    case starting
     case recording
     case processing
     case completed
@@ -22,9 +22,8 @@ enum RecordingState {
 /// Active pipeline state for realtime streaming mode
 private struct ActivePipeline {
     let sttService: AliyunASRService
-    let llmTask: Task<String, Error>?
-    let llmContinuation: AsyncThrowingStream<STTPartialResult, Error>.Continuation
     var accumulatedTranscript: String = ""
+    var sttError: Error?
 }
 
 @MainActor
@@ -36,6 +35,9 @@ final class RecordingManager {
     var processingProgress: Double = 0
     var currentAmplitude: Float = 0
 
+    // Callback to keep HotkeyManager in sync when recording stops/cancels/fails
+    var onRecordingEnded: (() -> Void)?
+
     // Traditional file-based recorder
     private let audioRecorder = AudioRecorder()
 
@@ -45,13 +47,17 @@ final class RecordingManager {
     // Active pipeline for realtime mode
     private var activePipeline: ActivePipeline?
     private var sttProcessingTask: Task<Void, Never>?
+    private var activeProcessingTask: Task<Void, Never>?
+    private var startTask: Task<Void, Never>?
+
+    // Handle quick release or cancel while async startup is still in progress
+    private var pendingStopWhileStarting = false
+    private var pendingCancelWhileStarting = false
 
     private let llmService = LLMService()
     private let clipboardManager = ClipboardManager.shared
     private let soundManager = SoundManager.shared
     private let settings = AppSettings.shared
-    private var amplitudeObserver: AnyCancellable?
-    private var realtimeAmplitudeObserver: AnyCancellable?
 
     private var modelContext: ModelContext?
     private(set) var isHandsFreeMode = false
@@ -59,6 +65,11 @@ final class RecordingManager {
     /// Whether using realtime streaming mode (Aliyun ASR)
     private var isRealtimeMode: Bool {
         settings.sttProvider == .aliyunASR
+    }
+
+    var isStarting: Bool {
+        if case .starting = state { return true }
+        return false
     }
 
     var isRecording: Bool {
@@ -72,12 +83,9 @@ final class RecordingManager {
     }
 
     init() {
-        // Forward amplitude changes from AudioRecorder
-        amplitudeObserver = audioRecorder.$currentAmplitude
-            .receive(on: RunLoop.main)
-            .sink { [weak self] amplitude in
-                self?.currentAmplitude = amplitude
-            }
+        audioRecorder.onAmplitudeUpdate = { [weak self] amplitude in
+            self?.currentAmplitude = amplitude
+        }
     }
 
     func setModelContext(_ context: ModelContext) {
@@ -89,18 +97,35 @@ final class RecordingManager {
     func startRecording() {
         guard case .idle = state else { return }
 
-        Task {
+        state = .starting
+        errorMessage = nil
+        pendingStopWhileStarting = false
+        pendingCancelWhileStarting = false
+
+        startTask = Task {
             do {
                 if isRealtimeMode {
-                    // Use realtime streaming pipeline
                     try await startRealtimePipeline()
                 } else {
-                    // Use traditional file-based recording
                     try await startTraditionalRecording()
                 }
+
+                // If user cancelled or released while startup was awaiting permission/engine
+                if pendingCancelWhileStarting {
+                    pendingCancelWhileStarting = false
+                    pendingStopWhileStarting = false
+                    cancelRecording()
+                } else if pendingStopWhileStarting {
+                    pendingStopWhileStarting = false
+                    stopRecording()
+                }
             } catch {
+                pendingStopWhileStarting = false
+                pendingCancelWhileStarting = false
+                isHandsFreeMode = false
                 state = .failed(error)
                 errorMessage = error.localizedDescription
+                onRecordingEnded?()
             }
         }
     }
@@ -118,70 +143,50 @@ final class RecordingManager {
         state = .recording
         errorMessage = nil
 
-        // Play start sound
         soundManager.playStartSound()
     }
 
     /// Realtime streaming pipeline (for Aliyun ASR)
-    /// Recording, STT, and LLM run in parallel
     private func startRealtimePipeline() async throws {
-        // 1. Create realtime audio capture
-        realtimeCapture = RealtimeAudioCapture()
+        // Check microphone permission before starting AVAudioEngine
+        let permission = await AudioRecorder.requestMicrophonePermission()
+        guard permission else {
+            throw RecordingError.permissionDenied
+        }
 
-        // Observe amplitude from realtime capture
-        realtimeAmplitudeObserver = realtimeCapture?.$currentAmplitude
-            .receive(on: RunLoop.main)
-            .sink { [weak self] amplitude in
-                self?.currentAmplitude = amplitude
-            }
+        let capture = RealtimeAudioCapture()
+        capture.onAmplitudeUpdate = { [weak self] amplitude in
+            self?.currentAmplitude = amplitude
+        }
+        realtimeCapture = capture
 
-        // 2. Start audio capture and get audio stream
-        let audioStream = try realtimeCapture!.startCapturing()
+        // Start audio capture and get 16kHz PCM stream
+        let audioStream = try capture.startCapturing()
 
-        // 3. Create STT service and result stream
+        // Create STT service and start realtime transcription stream
         let sttService = AliyunASRService(apiKey: settings.sttAPIKey)
         let sttResultStream = sttService.transcribeRealtime(audioStream: audioStream)
 
-        // 4. Create LLM input channel using makeStream
-        let (llmInputStream, llmContinuation) = AsyncThrowingStream<STTPartialResult, Error>.makeStream()
-
-        // 5. Start LLM task in parallel (if configured)
-        let llmTask: Task<String, Error>?
-        if settings.isLLMConfigured {
-            llmTask = Task {
-                try await self.llmService.polishWithAccumulation(sentences: llmInputStream)
-            }
-        } else {
-            llmTask = nil
-        }
-
-        // 6. Create recording with initial state
         let recording = Recording(
-            audioFileURL: nil,  // Will be set when stopped
+            audioFileURL: nil,
             status: .recording
         )
         currentRecording = recording
 
-        // 7. Save pipeline state
-        activePipeline = ActivePipeline(
-            sttService: sttService,
-            llmTask: llmTask,
-            llmContinuation: llmContinuation
-        )
+        activePipeline = ActivePipeline(sttService: sttService)
 
         state = .recording
         errorMessage = nil
 
-        // Play start sound
         soundManager.playStartSound()
 
-        // 8. Start processing STT results in background
+        // Process STT partial results as they arrive
         sttProcessingTask = Task { [weak self] in
             await self?.processSTTResults(sttResultStream)
         }
     }
 
-    /// Process STT results and forward to LLM
+    /// Collect realtime STT results into activePipeline and currentRecording
     private func processSTTResults(_ stream: AsyncThrowingStream<STTPartialResult, Error>) async {
         var transcript = ""
 
@@ -190,47 +195,48 @@ final class RecordingManager {
                 guard !Task.isCancelled else { break }
 
                 if partial.isComplete {
-                    // STT completed, finish LLM input
-                    activePipeline?.llmContinuation.finish()
                     break
                 }
 
                 if !partial.text.isEmpty {
-                    // Accumulate transcript
                     if !transcript.isEmpty {
                         transcript += " "
                     }
                     transcript += partial.text
 
-                    // Update recording's original transcript
                     currentRecording?.originalTranscript = transcript
                     activePipeline?.accumulatedTranscript = transcript
-
-                    // Forward to LLM
-                    activePipeline?.llmContinuation.yield(partial)
                 }
             }
+        } catch is CancellationError {
+            // Expected on cancelRecording()
         } catch {
-            // STT failed, finish with error
-            activePipeline?.llmContinuation.finish(throwing: error)
+            activePipeline?.sttError = error
 
-            // If still recording, mark as failed
             if case .recording = state {
-                await MainActor.run {
-                    self.state = .failed(error)
-                    self.errorMessage = error.localizedDescription
-                }
+                // Stop capture immediately on mid-recording STT failure
+                let savedURL = realtimeCapture?.stopCapturing()
+                currentRecording?.audioFileURL = savedURL
+                currentRecording?.duration = realtimeCapture?.recordingDuration ?? 0
+                failCurrentRecording(with: error)
+                cleanupPipeline()
             }
         }
     }
 
     func stopRecording() {
+        if case .starting = state {
+            pendingStopWhileStarting = true
+            return
+        }
+
         guard case .recording = state else { return }
 
-        // Play end sound
+        isHandsFreeMode = false
+        onRecordingEnded?()
         soundManager.playEndSound()
 
-        if isRealtimeMode {
+        if isRealtimeMode && realtimeCapture != nil {
             stopRealtimePipeline()
         } else {
             stopTraditionalRecording()
@@ -240,7 +246,7 @@ final class RecordingManager {
     /// Stop traditional file-based recording
     private func stopTraditionalRecording() {
         guard let url = audioRecorder.stopRecording() else {
-            state = .failed(RecordingError.recordingFailed)
+            failCurrentRecording(with: RecordingError.recordingFailed)
             return
         }
 
@@ -250,40 +256,46 @@ final class RecordingManager {
         processRecording()
     }
 
-    /// Stop realtime pipeline and complete processing
+    /// Stop realtime pipeline and complete optional LLM polishing
     private func stopRealtimePipeline() {
-        // 1. Stop audio capture (this will end the audio stream)
         let savedURL = realtimeCapture?.stopCapturing()
         currentRecording?.audioFileURL = savedURL
         currentRecording?.duration = realtimeCapture?.recordingDuration ?? 0
 
-        // Cleanup amplitude observer
-        realtimeAmplitudeObserver?.cancel()
-        realtimeAmplitudeObserver = nil
-
-        // 2. Audio stream ending will trigger STT completion
-        // 3. Wait for LLM to complete
         state = .processing
         processingProgress = 0.5
 
-        Task {
-            // Wait for STT processing to complete
+        activeProcessingTask = Task {
+            // Wait for realtime STT stream to finalize
             await sttProcessingTask?.value
 
-            // Get LLM result if available
-            if let llmTask = activePipeline?.llmTask {
+            guard !Task.isCancelled else { return }
+
+            // Abort completion if STT failed
+            if let sttError = activePipeline?.sttError {
+                failCurrentRecording(with: sttError)
+                cleanupPipeline()
+                return
+            }
+
+            let transcript = (activePipeline?.accumulatedTranscript ?? currentRecording?.originalTranscript ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            currentRecording?.originalTranscript = transcript
+
+            // Polish with LLM if configured and transcript is non-empty
+            if settings.isLLMConfigured && !transcript.isEmpty {
                 processingProgress = 0.7
                 do {
-                    let polished = try await llmTask.value
+                    let polished = try await llmService.polish(transcript: transcript)
                     currentRecording?.polishedText = polished
                 } catch {
-                    // LLM failed, fall back to accumulated transcript
-                    currentRecording?.polishedText = activePipeline?.accumulatedTranscript ?? currentRecording?.originalTranscript ?? ""
+                    // Fall back to raw transcript on LLM failure
+                    currentRecording?.polishedText = transcript
+                    errorMessage = "LLM polishing failed, using raw transcript: \(error.localizedDescription)"
                 }
                 processingProgress = 0.9
             } else {
-                // No LLM configured, use accumulated transcript
-                currentRecording?.polishedText = activePipeline?.accumulatedTranscript ?? currentRecording?.originalTranscript ?? ""
+                currentRecording?.polishedText = transcript
             }
 
             completePipeline()
@@ -297,13 +309,7 @@ final class RecordingManager {
 
         if let recording = currentRecording {
             saveRecording(recording)
-        }
-
-        let finalText = currentRecording?.polishedText ?? ""
-        if settings.autoPasteEnabled {
-            clipboardManager.pasteAtCursor(text: finalText)
-        } else {
-            clipboardManager.copy(text: finalText)
+            deliverResult(recording.polishedText)
         }
 
         state = .completed
@@ -311,31 +317,64 @@ final class RecordingManager {
         currentRecording = nil
     }
 
+    /// Copy and optionally auto-paste non-empty output text
+    private func deliverResult(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if settings.autoPasteEnabled {
+            clipboardManager.pasteAtCursor(text: text, restoreOriginal: settings.restoreClipboardAfterPaste)
+        } else {
+            clipboardManager.copy(text: text)
+        }
+    }
+
+    /// Persist failed recording (so its audio file is not orphaned on disk) and update state
+    private func failCurrentRecording(with error: Error) {
+        if let recording = currentRecording {
+            recording.status = .failed
+            if recording.audioFileURL != nil {
+                saveRecording(recording)
+            }
+        }
+        currentRecording = nil
+        isHandsFreeMode = false
+        state = .failed(error)
+        errorMessage = error.localizedDescription
+        onRecordingEnded?()
+    }
+
     /// Cleanup pipeline resources
     private func cleanupPipeline() {
         activePipeline = nil
         sttProcessingTask = nil
         realtimeCapture = nil
+        currentAmplitude = 0
     }
 
     func cancelRecording() {
-        if isRealtimeMode && realtimeCapture != nil {
-            // Cancel realtime pipeline
+        if case .starting = state {
+            pendingCancelWhileStarting = true
+            isHandsFreeMode = false
+            onRecordingEnded?()
+            return
+        }
+
+        activeProcessingTask?.cancel()
+        activeProcessingTask = nil
+
+        if realtimeCapture != nil {
             realtimeCapture?.cancelCapturing()
-            activePipeline?.llmContinuation.finish(throwing: CancellationError())
-            activePipeline?.llmTask?.cancel()
             sttProcessingTask?.cancel()
             cleanupPipeline()
-            realtimeAmplitudeObserver?.cancel()
-            realtimeAmplitudeObserver = nil
         } else {
-            // Cancel traditional recording
             audioRecorder.cancelRecording()
         }
 
         currentRecording = nil
         state = .idle
         isHandsFreeMode = false
+        onRecordingEnded?()
     }
 
     /// Reset state to idle (called when widget dismisses)
@@ -345,11 +384,9 @@ final class RecordingManager {
 
     func toggleHandsFreeRecording() {
         if case .recording = state {
-            // Stop hands-free recording
             isHandsFreeMode = false
             stopRecording()
         } else if case .idle = state {
-            // Start hands-free recording
             isHandsFreeMode = true
             startRecording()
         }
@@ -362,7 +399,12 @@ final class RecordingManager {
     }
 
     func stopHoldRecording() {
-        guard case .recording = state, !isHandsFreeMode else { return }
+        guard !isHandsFreeMode else { return }
+        if case .starting = state {
+            pendingStopWhileStarting = true
+            return
+        }
+        guard case .recording = state else { return }
         stopRecording()
     }
 
@@ -371,14 +413,14 @@ final class RecordingManager {
     private func processRecording() {
         guard let recording = currentRecording,
               let audioURL = recording.audioFileURL else {
-            state = .failed(RecordingError.fileNotFound)
+            failCurrentRecording(with: RecordingError.fileNotFound)
             return
         }
 
         state = .processing
         processingProgress = 0
 
-        Task {
+        activeProcessingTask = Task {
             do {
                 // Step 1: Transcribe audio (0-50% progress)
                 processingProgress = 0.1
@@ -393,7 +435,6 @@ final class RecordingManager {
                 processingProgress = 0.5
 
                 // Step 2: Polish with LLM (50-100% progress)
-                // Skip LLM call if transcript is empty (no speech detected)
                 let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if settings.isLLMConfigured && !trimmedTranscript.isEmpty {
                     processingProgress = 0.6
@@ -402,7 +443,6 @@ final class RecordingManager {
                     recording.polishedText = polished
                     processingProgress = 0.9
                 } else {
-                    // No LLM configured or empty transcript, use original
                     recording.polishedText = transcript
                 }
 
@@ -410,25 +450,16 @@ final class RecordingManager {
                 recording.status = .completed
                 processingProgress = 1.0
 
-                // Save to history
                 saveRecording(recording)
-
-                // Copy to clipboard and optionally paste
-                let finalText = recording.polishedText
-                if settings.autoPasteEnabled {
-                    clipboardManager.pasteAtCursor(text: finalText)
-                } else {
-                    clipboardManager.copy(text: finalText)
-                }
+                deliverResult(recording.polishedText)
 
                 state = .completed
                 currentRecording = nil
 
+            } catch is CancellationError {
+                // Cancelled explicitly
             } catch {
-                recording.status = .failed
-                state = .failed(error)
-                errorMessage = error.localizedDescription
-                currentRecording = nil
+                failCurrentRecording(with: error)
             }
         }
     }
@@ -436,7 +467,9 @@ final class RecordingManager {
     private func saveRecording(_ recording: Recording) {
         guard let context = modelContext else { return }
 
-        context.insert(recording)
+        if recording.modelContext == nil {
+            context.insert(recording)
+        }
         do {
             try context.save()
         } catch {
@@ -449,7 +482,6 @@ final class RecordingManager {
     func deleteRecording(_ recording: Recording) {
         guard let context = modelContext else { return }
 
-        // Delete audio file if exists
         if let url = recording.audioFileURL {
             audioRecorder.deleteRecording(at: url)
         }
@@ -475,6 +507,43 @@ final class RecordingManager {
                     errorMessage = "Failed to save polished text: \(error.localizedDescription)"
                 }
             } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Re-run STT (and optional LLM polish) on a saved recording with an existing audio file
+    func retranscribe(_ recording: Recording) {
+        guard let audioURL = recording.audioFileURL,
+              FileManager.default.fileExists(atPath: audioURL.path) else {
+            errorMessage = RecordingError.fileNotFound.localizedDescription
+            return
+        }
+
+        recording.status = .processing
+        try? modelContext?.save()
+
+        Task {
+            do {
+                let sttService = STTServiceFactory.createService(
+                    for: settings.sttProvider,
+                    settings: settings
+                )
+                let transcript = try await sttService.transcribe(audioURL: audioURL)
+                recording.originalTranscript = transcript
+
+                let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if settings.isLLMConfigured && !trimmed.isEmpty {
+                    recording.polishedText = try await llmService.polish(transcript: transcript)
+                } else {
+                    recording.polishedText = transcript
+                }
+
+                recording.status = .completed
+                try modelContext?.save()
+            } catch {
+                recording.status = .failed
+                try? modelContext?.save()
                 errorMessage = error.localizedDescription
             }
         }
